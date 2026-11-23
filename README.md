@@ -50,31 +50,31 @@ Das Ziel des Projekts ist die Entwicklung einer **realistischen, im Semester vol
 
 ```mermaid
 flowchart TD
-    Developer["Entwickler / Client<br>(curl, Frontend, Microservice)"]
+    Developer["Client / Entwickler<br>(curl, Frontend, Service)"]
 
     subgraph DocuPulse["DocuPulse API Server (Rust / Axum)"]
         Router["HTTP Endpoint<br>POST /api/v1/extract"]
-        Safety["Lokale Vorprüfung (In-Memory)<br>Größenlimit & Magic-Byte-Check (%PDF-)"]
-        TextExtract["Lokaler PDF-Text-Parser<br>(Textlayer & Seitenzahl)"]
-        LocalSem["Stufe 1: Lokale Semantische Extraktion<br>(Kontext-/Key-Value-Parser, Normalisierung & Tabellenheuristik)"]
-        SchemaVal["Strikte JSON- & Schema-Validierung<br>(Serde / JSON-Schema)"]
+        Safety["Vorprüfung im RAM<br>Max. 10 MB & %PDF-"]
+        TextExtract["PDF-Text-Parser<br>(Textlayer & Seitenzahl)"]
+        LocalSem["Stufe 1: Lokale Extraktion<br>(Key-Value, Normalisierung, Tabellen)"]
+        SchemaVal["JSON- & Schema-Validierung<br>(Serde / JSON-Schema)"]
     end
 
-    subgraph ExternalAI["Stufe 2: Externe KI-Schnittstelle (Fallback)"]
-        Gemini["Google Gemini API<br>(Gemini Flash – Structured Output)"]
+    subgraph ExternalAI["Stufe 2: KI-Fallback"]
+        Gemini["Google Gemini API<br>(Gemini Flash, JSON-Modus)"]
     end
 
     Developer -->|"Multipart POST: PDF + profile/schema"| Router
     Router --> Safety
-    Safety -->|"Ungültig / Kein PDF"| Error400["HTTP 400 / 413 JSON Error<br>(0 Kosten)"]
+    Safety -->|"Ungültig / zu groß"| Error400["HTTP 400 / 413 Error"]
     Safety -->|"Valides PDF"| TextExtract
-    TextExtract -->|"Kein Textlayer im MVP"| Error422["HTTP 422 JSON Error<br>(Scan im MVP abgewiesen)"]
+    TextExtract -->|"Kein Textlayer"| Error422["HTTP 422 Error<br>(Scan im MVP abgewiesen)"]
     TextExtract -->|"Extrahierter Text"| LocalSem
-    LocalSem -->|"Alle Pflichtfelder lokal erkannt"| SchemaVal
-    LocalSem -->|"Unvollständig / Komplexes Schema"| Gemini
+    LocalSem -->|"Vollständig & plausibel"| SchemaVal
+    LocalSem -->|"Unvollständig / Custom Schema"| Gemini
     Gemini -->|"Roh-JSON"| SchemaVal
     SchemaVal -->|"Valides JSON (HTTP 200)"| Developer
-    SchemaVal -.->|"Schema-Verletzung (HTTP 422)"| Developer
+    SchemaVal -.->|"Schema-Fehler (HTTP 422)"| Developer
     Error400 -.-> Developer
     Error422 -.-> Developer
 ```
@@ -136,9 +136,9 @@ curl -X POST "http://localhost:8000/api/v1/extract" \
 
 ---
 
-## 6. Projektstruktur & Deliverables (Phase 1)
+## 6. Projektstruktur & Deliverables (Phase 1 & Phase 2)
 
-Alle Dokumente der Phase 1 (Produktspezifikation & Anforderungsanalyse) sind im Repository verlinkt:
+Alle Dokumente aus **Phase 1 (Produktspezifikation)** und **Phase 2 (Softwarearchitektur)** sind im Repository verlinkt:
 
 ```text
 PAISE-Projekt/
@@ -146,13 +146,28 @@ PAISE-Projekt/
 ├── README.md               # Projektüberblick: Idee, Problem, Zielgruppe & Projektziel
 │
 ├── docs/
-│   ├── requirements.md     # Detaillierte Anforderungen (11 User Stories, FA, NFA, MoSCoW, Konfliktprüfung)
-│   ├── mvp.md              # MVP-Scope: In-/Out-of-Scope, Hybrid-Flow, API-Kosten & Abhängigkeiten
-│   └── ai-usage.md         # Dokumentation des KI-Einsatzes, Prompts, Ergebnisse & kritische Reflexion
+│   ├── requirements.md     # Phase 1: Detaillierte Anforderungen (11 User Stories, FA, NFA, MoSCoW)
+│   ├── mvp.md              # Phase 1: MVP-Scope, Hybrid-Flow, API-Kosten & Abhängigkeiten
+│   ├── architecture.md     # Phase 2: C4-Diagramme, Variantenvergleich, Tech-Stack, Datenmodell & API-Design
+│   ├── hosting.md          # Phase 2: Hosting-Vergleich (Cloud Run, Render, Railway, Fly.io, Hetzner) & Kosten
+│   ├── adr/                # Phase 2: Architecture Decision Records (ADR-001 bis ADR-003)
+│   │   ├── README.md
+│   │   ├── ADR-001-modular-monolith-rust-axum.md
+│   │   ├── ADR-002-local-first-hybrid-extraction-and-gemini-fallback.md
+│   │   └── ADR-003-stateless-in-memory-zero-retention-and-dual-validation.md
+│   └── ai-usage.md         # Phase 1 & 2: Dokumentation des KI-Einsatzes, Korrekturen & kritische Reflexion
 │
-└── [Ab Phase 2: Cargo.toml, src/, tests/]
+└── [Ab Phase 3: Cargo.toml, src/, tests/]
 ```
 
+### Phase 1: Produktspezifikation & Anforderungsanalyse
 - 📄 **[docs/requirements.md](docs/requirements.md):** Vollständige Anforderungsspezifikation, Personas, 11 User Stories mit überprüfbaren Given-When-Then-Akzeptanzkriterien, funktionale/nichtfunktionale Anforderungen und Widerspruchsprüfung.
 - 🎯 **[docs/mvp.md](docs/mvp.md):** Klare Abgrenzung des MVP-Scopes (In-Scope vs. Out-of-Scope), Local-First-Hybrid-Pipeline, Kosten- und Abhängigkeitsanalyse für den externen Gemini-Fallback sowie Definition of Done.
-- 🤖 **[docs/ai-usage.md](docs/ai-usage.md):** Nachvollziehbare Dokumentation unseres KI-Einsatzes im Requirements-Engineering-Prozess inklusive kritischer Bewertung und manueller Korrekturen.
+
+### Phase 2: Softwarearchitektur & Technisches Design
+- 🏗️ **[docs/architecture.md](docs/architecture.md):** Architekturüberblick, Variantenvergleich (Modularer Monolith vs. Microservices vs. FaaS), begründete Technologieauswahl, C4-Diagramme (Level 1–3), In-Memory-Datenmodell, REST-API- & Fehlerdesign sowie Risikoanalyse.
+- ☁️ **[docs/hosting.md](docs/hosting.md):** Hosting-Vergleich (Google Cloud Run, Render, Railway, Fly.io, Hetzner), Gesamtkostenrechnung und Multi-Stage-Docker-Deployment-Konzept.
+- 📑 **[docs/adr/](docs/adr/README.md):** Architecture Decision Records zu Architekturstil (`ADR-001`), Local-First Hybrid-Extraktion (`ADR-002`) und In-Memory-Verarbeitung / Pure-Rust PDF-Parsing / Dualer Validierung (`ADR-003`).
+
+### Phasenübergreifende KI-Dokumentation
+- 🤖 **[docs/ai-usage.md](docs/ai-usage.md):** Nachvollziehbare Dokumentation des KI-Einsatzes (inkl. Gemini 4 Neon und kritischer Überprüfung von KI-Vorschlägen) über Phase 1 und Phase 2 hinweg.

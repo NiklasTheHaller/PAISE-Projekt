@@ -1,8 +1,13 @@
-# 🤖 Dokumentation des KI-Einsatzes & Kritische Reflexion (Phase 1)
+# 🤖 Dokumentation des KI-Einsatzes & Kritische Reflexion
 
 **Projekt:** DocuPulse – Leichtgewichtige Document Processing API (PDF-zu-JSON)  
-**Phase:** 1 – Produktspezifikation & Anforderungsanalyse  
-**Eingesetzte KI-Anwendungen:**  
+**Dokumentierte Phasen:** Phase 1 (Produktspezifikation) & Phase 2 (Softwarearchitektur)  
+
+---
+
+# Phase 1: Produktspezifikation & Anforderungsanalyse
+
+**Eingesetzte KI-Anwendungen (Phase 1):**  
 1. Exploration, Domänen-Schärfung & Generierung von User Stories / Akzeptanzkriterien  
 2. Strukturierung funktionaler/nichtfunktionaler Anforderungen & MVP-Abgrenzung  
 3. Qualitäts-Audit: Prüfung auf Widersprüche, Lücken und typische Requirements-Engineering-Fehler  
@@ -114,4 +119,51 @@ Auf Rückfrage der KI sowie durch unsere eigene Architektur-Reflexion haben wir 
 
 ### 4.3 Fazit & Ausblick auf Phase 2
 Die Verantwortung für den Scope und die Qualitätsmaßstäbe lag zu jedem Zeitpunkt beim Team: Die KI lieferte schnelle Entwürfe und strukturierte Analysen, während wir die strategischen Leitplanken (Fokus auf Entwickler, Beschränkung auf PDF-zu-JSON, eigene lokale semantische Informationsextraktion mit Hybrid-KI-Fallback, realistisches MVP mit 7 Must-Haves) gesetzt und geschärft haben.  
-Für **Phase 2 (Implementierung)** bildet diese Spezifikation ein klares Fundament, auf dem wir die KI gezielt für Rust-Boilerplate (`axum`-Routing, `serde`-Modelle, lokale Extraktions-Heuristiken) und automatisierte Integrationstests einsetzen können.
+Für die nächste Projektphase bildet diese Spezifikation ein klares Fundament, auf dem Architektur, Datenmodell, Schnittstellen sowie später Rust-Boilerplate und automatisierte Integrationstests aufbauen können.
+
+---
+
+# Phase 2: Softwarearchitektur & Technisches Design
+
+**Eingesetzte KI-Modelle & Rollen (Phase 2):**
+- **Gemini 4 Neon (Planungs- & Architektur-Modell):** Analyse der Phase-1-Dokumente, Web-Recherche zu aktuellen Hosting-Tarifen (Stand 2026) und Rust-PDF-Bibliotheken, Ausarbeitung von drei Architekturvarianten, C4-Diagrammen, In-Memory-Datenmodell, REST-API-Spezifikation, Risikomatrix und drei Architecture Decision Records (ADRs) sowie kritische Selbstprüfung typischer Architekturfehler.
+- **Execution-Agent (Ausführungsmodell):** Strukturierte Ausarbeitung und Verschriftlichung aller Phase-2-Deliverables (`docs/architecture.md`, `docs/hosting.md`, `docs/adr/README.md`, `ADR-001` bis `ADR-003`), Aktualisierung von `docs/ai-usage.md` und `README.md` sowie automatisierte Datei- und Link-Verifikation.
+- **Subagents:** In Phase 2 wurden **keine separaten Subagents** eingesetzt. Da das Repository in dieser Phase noch aus einer überschaubaren Menge eng gekoppelter Spezifikationsdokumente besteht, hätte ein Aufsplitten auf mehrere Subagent-Kontexte das Risiko von Inkonsistenzen zwischen C4-Diagrammen, Datenmodell, API-Design und ADRs erhöht. Stattdessen wurden Recherche, Planung und Ausarbeitung zentral koordiniert.
+
+---
+
+## 5. Übersicht & Methodik des KI-Einsatzes in Phase 2
+
+In Phase 2 wurde die KI gezielt entlang der drei zentralen architektonischen Aufgabenfelder eingesetzt:
+1. **Entwicklung & Vergleich alternativer Architekturvarianten:** Systematische Gegenüberstellung von *Zustandslosem Modularem Monolith*, *Microservice-Architektur mit Queue* und *Serverless Functions (FaaS)* gegen die harten NFAs aus Phase 1 (`NFA-01` bis `NFA-07`).
+2. **Technologie-, PDF-Crate- und Hosting-Evaluation (inkl. Live-Recherche):** Validierung konkreter Rust-Crates (`lopdf`, `pdf-extract`, `pdfium-render`, `pdf_oxide`) sowie aktueller 2026-Cloud-Tarife (Google Cloud Run, Render, Railway, Fly.io, Hetzner Cloud).
+3. **Schwachstellen-, Risikoanalyse & kritisches Review:** Gezielte Suche nach typischen Architekturfehlern (Overengineering, False Positives der Heuristik, Memory-Spikes, Prompt Injection, unberücksichtigte API-Fehlerpfade).
+
+---
+
+## 6. Kritische Hinterfragung & Korrektur von AI-Vorschlägen (Phase 2)
+
+Nicht jede naheliegende oder in Phase 1 vorweggenommene KI-Annahme hielt einer genauen technischen Überprüfung stand. Folgende Vorschläge wurden kritisch hinterfragt und gezielt korrigiert:
+
+| Bereich | Ursprünglicher AI-/Vorentwurf | Kritische Prüfung & Erkenntnis | Finale Architekturentscheidung |
+| :--- | :--- | :--- | :--- |
+| **1. PDF-Textextraktion (`lopdf` allein)** | In Phase 1 war `lopdf` als naheliegendes Rust-Crate für das PDF-Parsing benannt worden. | Eine fachliche Überprüfung zeigte: `lopdf` ist ein Low-Level-Parser für rohe PDF-Objekte (Dictionaries/Streams), bietet aber **keine fertige Textextraktion** inkl. Font-Metriken und CMap-/ToUnicode-Decoding. Ein reiner `lopdf`-Einsatz würde im Semester viel fehleranfälligen Parser-Code erfordern. | Kombination aus **`lopdf`** (Magic-Bytes, Verschlüsselung, Seitenzahl) + **`pdf-extract`** (Textlayer), sauber entkoppelt hinter einem **`PdfParser`-Trait** ([ADR-003](adr/ADR-003-stateless-in-memory-zero-retention-and-dual-validation.md)), um bei exotischen PDFs später problemlos auf `pdf_oxide` oder `pdfium-render` wechseln zu können. |
+| **2. Microservices / Sidecar & Redis-Queue** | KI-Standardmuster für Dokumenten-Pipelines schlugen eine Trennung in Rust-API-Gateway + Python-NLP/OCR-Worker + Redis-Queue vor (insbesondere im Hinblick auf `US-10`). | Diese Variante widerspricht direkt *Keep it Simple*, dem Semesterzeitrahmen sowie `NFA-01` (≤ 50 ms), `NFA-02` (≤ 50 MB RAM), `NFA-04` (keine Zwischenspeicherung) und `NFA-06` (< 80 MB Container). | **Zustandsloser Modularer Monolith in Rust** ([ADR-001](adr/ADR-001-modular-monolith-rust-axum.md)) mit `tokio::task::spawn_blocking` für CPU-Arbeit; spätere Async-Jobs (`US-10`) werden zunächst In-Process (`tokio::mpsc`) geplant. |
+| **3. Ungeprüfter Local-First Short-Circuit & fehlender API-Key** | Frühe Ablaufentwürfe prüften bei Stufe 1 lediglich, ob ein Pflichtfeld irgendwie nicht-leer befüllt wurde, und gingen davon aus, dass Stufe 2 immer über einen gültigen `GEMINI_API_KEY` verfügt. | **Schwachstelle 1 (False Positives):** Eine Heuristik könnte eine Kundennummer fälschlich als `invoice_number` extrahieren und so den hilfreichen Gemini-Fallback blockieren. **Schwachstelle 2:** Ohne gesetzten API-Key würde ein Fallback-Versuch sonst unkontrolliert in `500` oder `502` laufen. | Einführung eines expliziten **`CompletenessCheck` mit Plausibilitätsregeln** (Datumsformat, ISO-Währung, Summen-Konsistenz) vor dem Short-Circuit sowie Definition des klaren Fehlercodes **`503 LLM_FALLBACK_UNAVAILABLE`** in [docs/architecture.md](architecture.md) & [ADR-002](adr/ADR-002-local-first-hybrid-extraction-and-gemini-fallback.md). |
+| **4. Veraltete Hosting-Free-Tier-Annahmen** | Ältere Trainingsdaten empfahlen häufig **Fly.io** pauschal als „kostenlosen Hobby-Free-Tier“ für kleine Container. | Eine Web-Recherche zum Stand 2026 ergab, dass Fly.io den kostenlosen Hobby-Tarif für Neukunden eingestellt hat (Pay-as-you-go ab ca. 2 USD/Monat) und Hetzner die Einstiegspreise auf die CX23-Generation angepasst hat. | Faktenbasierter Vergleich in [docs/hosting.md](hosting.md): **Google Cloud Run** (Always-Free-Tier bis 2 Mio. Requests) als 0-€-Favorit (mit Kreditkarten-Hinweis) und **Render Free** als Alternative ohne Kreditkarte. |
+
+---
+
+## 7. Kritische Reflexion & Ausblick auf Phase 3 (Implementierung)
+
+### 7.1 Was hat in Phase 2 besonders gut funktioniert?
+- **Anforderungsgetriebene Traceability:** Durch das explizite Mapping von `US-01`–`US-07` und `NFA-01`–`NFA-07` auf Architekturkomponenten entstanden keine „schwebenden“ Infrastruktur-Komponenten (z. B. wurde bewusst auf jede Datenbank verzichtet).
+- **Kombination aus Architektur-Synthese und Live-Faktenprüfung:** Das Hinterfragen älterer Crate- und Preisannahmen durch gezielte Recherche verhinderte, dass falsche Bibliotheksannahmen (`lopdf` als Textextractor) oder veraltete Hosting-Tarife in die Dokumentation wanderten.
+
+### 7.2 Wo lagen Risiken beim KI-Einsatz?
+- **Neigung zu „lehrbuchhaften“ Verteilungs-Mustern:** KI-Modelle tendieren bei Begriffen wie *Hybrid-Pipeline* oder *Async-Jobs* reflexartig zu Microservices, Message Brokers oder schweren Python-ML-Stacks. Erst die konsequente Prüfung gegen das < 80-MB-Image-Ziel und die < 50-ms-Latenz lenkte den Entwurf zurück auf einen schlanken modularen Monolithen.
+- **Detailkonsistenz zwischen Text, Diagramm und Fehlercodes:** Fehlercodes, Parameterregeln (`profile` XOR `schema`) und Limits (10 MB, 5 Seiten, 20 Zeichen, 15 s Timeout) mussten über `docs/requirements.md`, `docs/mvp.md`, `docs/architecture.md`, `docs/hosting.md` und die ADRs hinweg aktiv abgeglichen werden.
+
+### 7.3 Fazit & Übergang in Phase 3 (Implementierung)
+Mit Abschluss von Phase 2 liegen eine umsetzungsreife modulare Struktur (`src/`-Layout), ein typsicheres In-Memory-Datenmodell, vollständige HTTP- und Fehlerverträge, drei begründete ADRs sowie ein konkreter Deployment-Plan vor. In **Phase 3 (Implementierung)** kann auf Basis dieser Spezifikation unmittelbar mit `Cargo.toml`, dem `PdfParser`- und `LlmClient`-Trait, der lokalen semantischen Engine und offline ausführbaren `cargo test`-Integrationstests begonnen werden.
+
