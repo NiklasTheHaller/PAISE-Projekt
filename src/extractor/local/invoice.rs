@@ -72,7 +72,7 @@ pub fn extract_invoice_draft(raw_text: &str) -> LocalExtractionDraft {
     let (total_amount, total_line_currency) = extract_total_and_currency(&text);
     let tax_amount = extract_tax_amount(&text);
     let currency = total_line_currency.or_else(|| normalize_currency(&text));
-    let line_items = extract_line_items(&text);
+    let (line_items, table_detected) = extract_line_items(&text);
 
     let mut data = Map::new();
     let mut missing = Vec::new();
@@ -92,6 +92,10 @@ pub fn extract_invoice_draft(raw_text: &str) -> LocalExtractionDraft {
             data.insert("total_amount".to_string(), json!(v));
         }
         None => missing.push("total_amount".to_string()),
+    }
+
+    if (table_detected || has_subtotal_cue(&text)) && line_items.is_empty() {
+        missing.push("line_items".to_string());
     }
 
     data.insert(
@@ -276,6 +280,7 @@ fn extract_total_and_currency(text: &str) -> (Option<f64>, Option<String>) {
         let lower = line.to_lowercase();
         if lower.contains("zwischensumme")
             || lower.contains("subtotal")
+            || lower.contains("sub total")
             || lower.contains("nettobetrag")
             || lower.contains("net amount")
         {
@@ -333,9 +338,11 @@ fn extract_trailing_amount(line: &str) -> Option<f64> {
     last_amount
 }
 
-fn extract_line_items(text: &str) -> Vec<LineItem> {
+fn extract_line_items(text: &str) -> (Vec<LineItem>, bool) {
     let mut in_table = false;
+    let mut table_detected = false;
     let mut items = Vec::new();
+    let mut pending_row: Option<(String, usize)> = None;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -347,6 +354,7 @@ fn extract_line_items(text: &str) -> Vec<LineItem> {
         if !in_table {
             if is_table_header_line(&lower) {
                 in_table = true;
+                table_detected = true;
             }
             continue;
         }
@@ -361,10 +369,37 @@ fn extract_line_items(text: &str) -> Vec<LineItem> {
 
         if let Some(item) = parse_line_item_row(line) {
             items.push(item);
+            pending_row = None;
+            continue;
+        }
+
+        if let Some((prev, count)) = pending_row.take() {
+            let combined = format!("{prev} {line}");
+            if let Some(item) = parse_line_item_row(&combined) {
+                items.push(item);
+            } else if count < 3 {
+                pending_row = Some((combined, count + 1));
+            } else {
+                pending_row = Some((line.to_string(), 1));
+            }
+        } else {
+            pending_row = Some((line.to_string(), 1));
         }
     }
 
-    items
+    (items, table_detected)
+}
+
+fn has_subtotal_cue(text: &str) -> bool {
+    text.lines().any(|line| {
+        let lower = line.to_lowercase();
+        let has_cue = lower.contains("sub total")
+            || lower.contains("subtotal")
+            || lower.contains("zwischensumme")
+            || lower.contains("nettobetrag")
+            || lower.contains("net amount");
+        has_cue && line.chars().any(|c| c.is_ascii_digit())
+    })
 }
 
 fn is_table_header_line(lower: &str) -> bool {
@@ -372,13 +407,20 @@ fn is_table_header_line(lower: &str) -> bool {
         || lower.contains("bezeichnung")
         || lower.contains("leistung")
         || lower.contains("artikel")
+        || lower.contains("position")
         || lower.contains("description")
+        || lower.contains("service")
+        || lower.contains("product")
+        || lower.contains("produkt")
         || lower.contains("item");
     let has_price_or_qty = lower.contains("menge")
         || lower.contains("qty")
+        || lower.contains("hrs")
         || lower.contains("einzelpreis")
         || lower.contains("unit price")
+        || lower.contains("rate")
         || lower.contains("gesamt")
+        || lower.contains("sub total")
         || lower.contains("total")
         || lower.contains("preis")
         || lower.contains("price");
@@ -388,6 +430,7 @@ fn is_table_header_line(lower: &str) -> bool {
 fn is_table_end_line(lower: &str) -> bool {
     lower.contains("zwischensumme")
         || lower.contains("subtotal")
+        || lower.contains("sub total")
         || lower.contains("nettobetrag")
         || lower.contains("net amount")
         || lower.contains("mwst")
@@ -403,6 +446,7 @@ fn is_table_end_line(lower: &str) -> bool {
         || lower.contains("grand total")
         || lower.contains("amount due")
         || lower.starts_with("total:")
+        || lower.starts_with("total ")
         || lower.starts_with("vat ")
         || lower.starts_with("tax ")
         || lower.contains("bankverbindung")
@@ -416,6 +460,10 @@ fn parse_line_item_row(line: &str) -> Option<LineItem> {
         return None;
     }
 
+    parse_trailing_qty_row(&raw_tokens).or_else(|| parse_leading_qty_row(&raw_tokens))
+}
+
+fn parse_trailing_qty_row(raw_tokens: &[&str]) -> Option<LineItem> {
     // Walk from the right to collect the trailing 3 numeric fields: total, unit_price, quantity.
     let mut total_idx = None;
     let mut unit_idx = None;
@@ -472,7 +520,59 @@ fn parse_line_item_row(line: &str) -> Option<LineItem> {
     })
 }
 
+fn parse_leading_qty_row(raw_tokens: &[&str]) -> Option<LineItem> {
+    let qty_raw = raw_tokens.first()?.trim_end_matches(['x', 'X']);
+    let quantity = parse_numeric_token(qty_raw)?;
+    if quantity <= 0.0 {
+        return None;
+    }
+
+    let mut total_idx = None;
+    let mut unit_idx = None;
+    for (idx, tok) in raw_tokens.iter().enumerate().skip(1).rev() {
+        if is_ignorable_table_token(tok) {
+            continue;
+        }
+        if parse_numeric_token(tok).is_some() {
+            if total_idx.is_none() {
+                total_idx = Some(idx);
+            } else {
+                unit_idx = Some(idx);
+                break;
+            }
+        } else if total_idx.is_some() {
+            break;
+        }
+    }
+
+    let (unit_i, total_i) = (unit_idx?, total_idx?);
+    if unit_i <= 1 {
+        return None;
+    }
+
+    let unit_price = normalize_amount(raw_tokens[unit_i])?;
+    let total = normalize_amount(raw_tokens[total_i])?;
+    if (quantity * unit_price - total).abs() > 0.05 {
+        return None;
+    }
+
+    let description = raw_tokens[1..unit_i].join(" ").trim().to_string();
+    if description.is_empty() {
+        return None;
+    }
+
+    Some(LineItem {
+        description,
+        quantity,
+        unit_price,
+        total,
+    })
+}
+
 fn is_ignorable_table_token(tok: &str) -> bool {
+    if tok.ends_with('%') {
+        return true;
+    }
     let lower = tok.to_lowercase();
     matches!(
         lower.as_str(),
@@ -602,5 +702,59 @@ Gesamtbetrag: 250,00 EUR
         let draft = extract_invoice_draft(text);
         assert!(draft.is_complete_and_plausible);
         assert_eq!(draft.partial_data["vendor"], "Acme Cloud Services GmbH");
+    }
+
+    #[test]
+    fn extracts_sliced_invoices_multiline_leading_qty_table() {
+        let text = "\
+From:
+DEMO - Sliced Invoices
+Invoice Number INV-3337
+Invoice Date January 25, 2016
+Due Date January 31, 2016
+Total Due $93.50
+Hrs/Qty Service Rate/Price Adjust Sub Total
+1.00 Web Design
+This is a sample description... $85.00 0.00% $85.00
+Sub Total $85.00
+Tax $8.50
+Total $93.50
+";
+        let draft = extract_invoice_draft(text);
+        assert!(draft.is_complete_and_plausible, "draft: {draft:?}");
+        let items = draft.partial_data["line_items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["quantity"], 1.0);
+        assert_eq!(items[0]["unit_price"], 85.0);
+        assert_eq!(items[0]["total"], 85.0);
+        assert!(
+            items[0]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Web Design")
+        );
+    }
+
+    #[test]
+    fn escalates_to_cloud_fallback_when_table_or_subtotal_yields_empty_line_items() {
+        let text = "\
+From:
+DEMO - Sliced Invoices
+Invoice Number INV-3337
+Invoice Date January 25, 2016
+Total Due $93.50
+Hrs/Qty Service Rate/Price Adjust Sub Total
+unparseable scrambled row layout without price columns
+Sub Total $85.00
+Tax $8.50
+Total $93.50
+";
+        let draft = extract_invoice_draft(text);
+        assert!(!draft.is_complete_and_plausible);
+        assert!(
+            draft
+                .missing_required_fields
+                .contains(&"line_items".to_string())
+        );
     }
 }

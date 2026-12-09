@@ -237,6 +237,9 @@ Vor jedem Commit wurden `cargo fmt --all -- --check`, `cargo clippy --all-target
 3. **Unvollständige Kalenderdatum-Prüfung (`2026-02-31`) & Empfänger-Verwechslung (`f242112`):**
    - **Ursache:** `is_valid_iso_date_syntax` in [src/validation/mod.rs](../src/validation/mod.rs) prüfte nur `1..=12` und `1..=31`, sodass ein LLM-Halluzinationsdatum wie `2026-02-31` durchgerutscht wäre. Außerdem hätte `extract_vendor` in [src/extractor/local/invoice.rs](../src/extractor/local/invoice.rs) eine Zeile `Kunde: Beta Client GmbH` vor dem eigentlichen Aussteller als `vendor` wählen können.
    - **Fix:** Strikte Kalenderprüfung via `chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")`, Ergänzung von Empfänger-Präfixen (`kunde:`, `customer:`, `empfänger:`, `recipient:`) sowie Regressionstests für beide Fälle.
+4. **Realer PDF-Test (`wordpress-pdf-invoice-plugin-sample.pdf`): Mehrzeilige Tabellenzeilen & fehlende Fallback-Eskalation:**
+   - **Ursache:** Bei einem manuellen Postman-Test mit einer realen Beispielrechnung (`Sliced Invoices`) wurden alle 6 Kopffelder lokal korrekt erkannt, jedoch blieb `line_items` leer (`[]`), weil (a) der Tabellen-Header (`Hrs/Qty Service Rate/Price Adjust Sub Total`) und `0.00%`-Spalten sowie mehrzeilige Zeilen mit vorangestellter Menge (`1.00 Web Design\n... $85.00 0.00% $85.00`) nicht abgedeckt waren, und (b) `check_invoice_completeness_and_plausibility` ein leeres `line_items` auch dann als lokal vollständig akzeptierte, wenn im Dokument ein Tabellen-Header oder eine `Sub Total`-Zeile vorlag.
+   - **Fix:** Erweiterung des Tabellen-Parsers in [src/extractor/local/invoice.rs](../src/extractor/local/invoice.rs) um mehrzeilige Pufferung, Prozent-Token-Filterung und Leading-Quantity-Zeilen sowie eine Eskalationsregel: Erkennen eines Tabellen-Headers oder einer Zwischensummen-Zeile bei leerem `line_items` markiert `"line_items"` als fehlend und stößt sauber den Cloud-AI-Fallback an.
 
 ---
 
