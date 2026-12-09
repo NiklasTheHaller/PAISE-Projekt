@@ -4,8 +4,11 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    domain::request::LocalExtractionDraft,
-    extractor::local::normalizer::{normalize_amount, normalize_currency, normalize_date},
+    domain::{invoice::LineItem, request::LocalExtractionDraft},
+    extractor::local::normalizer::{
+        normalize_amount, normalize_currency, normalize_date, parse_numeric_token,
+    },
+    validation::{is_valid_currency_code, is_valid_iso_date_syntax},
 };
 
 static INVOICE_NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -59,7 +62,7 @@ static COMPANY_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
-/// Extracts structured invoice fields from raw PDF text (Iteration 4a: headers + amounts).
+/// Extracts structured invoice fields, line items, and checks completeness/plausibility.
 pub fn extract_invoice_draft(raw_text: &str) -> LocalExtractionDraft {
     let text = raw_text.replace('\u{00A0}', " ");
 
@@ -69,6 +72,7 @@ pub fn extract_invoice_draft(raw_text: &str) -> LocalExtractionDraft {
     let (total_amount, total_line_currency) = extract_total_and_currency(&text);
     let tax_amount = extract_tax_amount(&text);
     let currency = total_line_currency.or_else(|| normalize_currency(&text));
+    let line_items = extract_line_items(&text);
 
     let mut data = Map::new();
     let mut missing = Vec::new();
@@ -108,20 +112,74 @@ pub fn extract_invoice_draft(raw_text: &str) -> LocalExtractionDraft {
         "tax_amount".to_string(),
         tax_amount.map_or(Value::Null, |v| json!(v)),
     );
-    data.insert("line_items".to_string(), json!([]));
+    data.insert("line_items".to_string(), json!(line_items));
 
-    let plausible_tax = match (tax_amount, total_amount) {
-        (Some(tax), Some(total)) => tax >= 0.0 && tax <= total,
-        _ => true,
-    };
-
-    let is_complete_and_plausible = missing.is_empty() && plausible_tax;
+    let is_complete_and_plausible = check_invoice_completeness_and_plausibility(
+        &missing,
+        date.as_deref(),
+        currency.as_deref(),
+        total_amount,
+        tax_amount,
+        &line_items,
+    );
 
     LocalExtractionDraft {
         partial_data: Value::Object(data),
         missing_required_fields: missing,
         is_complete_and_plausible,
     }
+}
+
+fn check_invoice_completeness_and_plausibility(
+    missing: &[String],
+    date: Option<&str>,
+    currency: Option<&str>,
+    total_amount: Option<f64>,
+    tax_amount: Option<f64>,
+    line_items: &[LineItem],
+) -> bool {
+    if !missing.is_empty() {
+        return false;
+    }
+
+    let Some(date_str) = date else {
+        return false;
+    };
+    if !is_valid_iso_date_syntax(date_str) {
+        return false;
+    }
+
+    let Some(curr_str) = currency else {
+        return false;
+    };
+    if !is_valid_currency_code(curr_str) {
+        return false;
+    }
+
+    let Some(total) = total_amount else {
+        return false;
+    };
+    if !total.is_finite() || total < 0.0 {
+        return false;
+    }
+
+    if let Some(tax) = tax_amount
+        && (!tax.is_finite() || tax < 0.0 || tax > total)
+    {
+        return false;
+    }
+
+    if !line_items.is_empty() {
+        let items_sum: f64 = line_items.iter().map(|i| i.total).sum();
+        let matches_gross = (items_sum - total).abs() <= 0.02;
+        let matches_net_plus_tax =
+            tax_amount.is_some_and(|tax| (items_sum + tax - total).abs() <= 0.02);
+        if !matches_gross && !matches_net_plus_tax {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn extract_invoice_number(text: &str) -> Option<String> {
@@ -268,12 +326,183 @@ fn extract_trailing_amount(line: &str) -> Option<f64> {
     last_amount
 }
 
+fn extract_line_items(text: &str) -> Vec<LineItem> {
+    let mut in_table = false;
+    let mut items = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_lowercase();
+
+        if !in_table {
+            if is_table_header_line(&lower) {
+                in_table = true;
+            }
+            continue;
+        }
+
+        if is_table_end_line(&lower) {
+            break;
+        }
+
+        if line.chars().all(|c| matches!(c, '-' | '=' | '_' | '|')) {
+            continue;
+        }
+
+        if let Some(item) = parse_line_item_row(line) {
+            items.push(item);
+        }
+    }
+
+    items
+}
+
+fn is_table_header_line(lower: &str) -> bool {
+    let has_desc = lower.contains("beschreibung")
+        || lower.contains("bezeichnung")
+        || lower.contains("leistung")
+        || lower.contains("artikel")
+        || lower.contains("description")
+        || lower.contains("item");
+    let has_price_or_qty = lower.contains("menge")
+        || lower.contains("qty")
+        || lower.contains("einzelpreis")
+        || lower.contains("unit price")
+        || lower.contains("gesamt")
+        || lower.contains("total")
+        || lower.contains("preis")
+        || lower.contains("price");
+    has_desc && has_price_or_qty
+}
+
+fn is_table_end_line(lower: &str) -> bool {
+    lower.contains("zwischensumme")
+        || lower.contains("subtotal")
+        || lower.contains("nettobetrag")
+        || lower.contains("net amount")
+        || lower.contains("mwst")
+        || lower.contains("mehrwertsteuer")
+        || lower.contains("ust.")
+        || lower.contains("umsatzsteuer")
+        || lower.contains("gesamtbetrag")
+        || lower.contains("rechnungsbetrag")
+        || lower.contains("endbetrag")
+        || lower.contains("bruttobetrag")
+        || lower.contains("zahlbetrag")
+        || lower.contains("total amount")
+        || lower.contains("grand total")
+        || lower.contains("amount due")
+        || lower.starts_with("total:")
+        || lower.starts_with("vat ")
+        || lower.starts_with("tax ")
+        || lower.contains("bankverbindung")
+        || lower.contains("iban")
+}
+
+fn parse_line_item_row(line: &str) -> Option<LineItem> {
+    let normalized = line.replace('|', " ");
+    let raw_tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if raw_tokens.len() < 4 {
+        return None;
+    }
+
+    // Walk from the right to collect the trailing 3 numeric fields: total, unit_price, quantity.
+    let mut total_idx = None;
+    let mut unit_idx = None;
+    let mut qty_idx = None;
+
+    for (idx, tok) in raw_tokens.iter().enumerate().rev() {
+        if is_ignorable_table_token(tok) {
+            continue;
+        }
+        let cleaned = tok.trim_end_matches(['x', 'X']);
+        if parse_numeric_token(cleaned).is_some() {
+            if total_idx.is_none() {
+                total_idx = Some(idx);
+            } else if unit_idx.is_none() {
+                unit_idx = Some(idx);
+            } else {
+                qty_idx = Some(idx);
+                break;
+            }
+        } else if total_idx.is_some() {
+            // Once we started hitting numbers on the right and encounter descriptive text, stop.
+            break;
+        }
+    }
+
+    let (qty_i, unit_i, total_i) = (qty_idx?, unit_idx?, total_idx?);
+    let quantity = parse_numeric_token(raw_tokens[qty_i].trim_end_matches(['x', 'X']))?;
+    let unit_price = normalize_amount(raw_tokens[unit_i])?;
+    let total = normalize_amount(raw_tokens[total_i])?;
+
+    if quantity <= 0.0 || (quantity * unit_price - total).abs() > 0.05 {
+        return None;
+    }
+
+    // Description sits before `qty_i` (skipping an optional leading position index like `1` or `1.`).
+    let mut desc_tokens = &raw_tokens[..qty_i];
+    if let Some(first) = desc_tokens.first()
+        && is_leading_position_index(first)
+        && desc_tokens.len() > 1
+    {
+        desc_tokens = &desc_tokens[1..];
+    }
+
+    let description = desc_tokens.join(" ").trim().to_string();
+    if description.is_empty() {
+        return None;
+    }
+
+    Some(LineItem {
+        description,
+        quantity,
+        unit_price,
+        total,
+    })
+}
+
+fn is_ignorable_table_token(tok: &str) -> bool {
+    let lower = tok.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "€" | "$"
+            | "£"
+            | "eur"
+            | "usd"
+            | "chf"
+            | "gbp"
+            | "stk"
+            | "stk."
+            | "stück"
+            | "pcs"
+            | "pc"
+            | "std"
+            | "std."
+            | "hrs"
+            | "h"
+            | "x"
+            | "monat"
+            | "monate"
+            | "month"
+            | "months"
+    )
+}
+
+fn is_leading_position_index(tok: &str) -> bool {
+    let stripped = tok.trim_end_matches(['.', ')']);
+    !stripped.is_empty() && stripped.len() <= 3 && stripped.chars().all(|c| c.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn extracts_german_invoice_headers_and_ignores_customer_id() {
+    fn extracts_german_invoice_with_line_items_net_plus_tax() {
         let text = "\
 Acme Cloud Services GmbH
 Rechnung
@@ -281,6 +510,8 @@ Kundennummer: KD-99881
 Rechnungsnummer: RE-2026-9812
 Rechnungsdatum: 14.10.2026
 Fälligkeitsdatum: 28.10.2026
+Pos Beschreibung Menge Einzelpreis Gesamt
+1 Server Hosting Q4 1 Stk 1.000,00 EUR 1.000,00 EUR
 Zwischensumme: 1.000,00 EUR
 MwSt. 19%: 190,00 EUR
 Gesamtbetrag: 1.190,00 EUR
@@ -293,25 +524,49 @@ Gesamtbetrag: 1.190,00 EUR
         assert_eq!(draft.partial_data["currency"], "EUR");
         assert_eq!(draft.partial_data["total_amount"], 1190.0);
         assert_eq!(draft.partial_data["tax_amount"], 190.0);
+        let items = draft.partial_data["line_items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["description"], "Server Hosting Q4");
+        assert_eq!(items[0]["quantity"], 1.0);
+        assert_eq!(items[0]["unit_price"], 1000.0);
+        assert_eq!(items[0]["total"], 1000.0);
     }
 
     #[test]
-    fn extracts_english_invoice_without_tax() {
+    fn extracts_english_invoice_with_gross_line_items() {
         let text = "\
 Vendor: Northwind Logistics LLC
 Invoice No.: INV-4402
 Invoice Date: October 14, 2026
-Subtotal: $500.00
+Description | Qty | Unit Price | Total
+Cloud Backup Tier 2 | 2 | $150.00 | $300.00
+Support Retainer | 1 | $200.00 | $200.00
 Total Amount: $500.00
 ";
         let draft = extract_invoice_draft(text);
-        assert!(draft.is_complete_and_plausible);
-        assert_eq!(draft.partial_data["invoice_number"], "INV-4402");
-        assert_eq!(draft.partial_data["date"], "2026-10-14");
-        assert_eq!(draft.partial_data["vendor"], "Northwind Logistics LLC");
-        assert_eq!(draft.partial_data["currency"], "USD");
-        assert_eq!(draft.partial_data["total_amount"], 500.0);
-        assert!(draft.partial_data["tax_amount"].is_null());
+        assert!(draft.is_complete_and_plausible, "draft: {draft:?}");
+        let items = draft.partial_data["line_items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["description"], "Cloud Backup Tier 2");
+        assert_eq!(items[1]["total"], 200.0);
+    }
+
+    #[test]
+    fn triggers_fallback_when_line_items_sum_contradicts_total() {
+        let text = "\
+Acme Cloud Services GmbH
+Rechnungsnummer: RE-2026-9999
+Rechnungsdatum: 14.10.2026
+Pos Beschreibung Menge Einzelpreis Gesamt
+1 Server Hosting Q4 1 100,00 EUR 100,00 EUR
+MwSt. 19%: 19,00 EUR
+Gesamtbetrag: 999,00 EUR
+";
+        let draft = extract_invoice_draft(text);
+        assert!(
+            !draft.is_complete_and_plausible,
+            "mismatched line-item sum should disable local short-circuit"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod invoice;
 pub mod normalizer;
+pub mod schema_kv;
 
 use crate::{
     domain::request::{ExtractionProfile, ExtractionTarget, LocalExtractionDraft},
@@ -15,17 +16,15 @@ impl SemanticEngine {
         Self
     }
 
-    /// Runs deterministic DE/EN heuristics and normalizers against the extracted PDF text.
+    /// Runs deterministic DE/EN heuristics, table parsing, or custom-schema KV matching.
     pub fn extract(&self, doc: &ParsedDocument, target: &ExtractionTarget) -> LocalExtractionDraft {
         match target {
             ExtractionTarget::Profile(ExtractionProfile::Invoice) => {
                 invoice::extract_invoice_draft(&doc.raw_text)
             }
-            ExtractionTarget::CustomSchema(_) => LocalExtractionDraft {
-                partial_data: serde_json::json!({}),
-                missing_required_fields: vec!["custom_schema".to_string()],
-                is_complete_and_plausible: false,
-            },
+            ExtractionTarget::CustomSchema(schema) => {
+                schema_kv::extract_custom_schema_draft(&doc.raw_text, schema)
+            }
         }
     }
 }
