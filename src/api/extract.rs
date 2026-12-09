@@ -32,22 +32,6 @@ pub trait ExtractionService: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<ExtractionResponse, AppError>> + Send + 'a>>;
 }
 
-/// Temporary Milestone 2 stub service before PDF parser and pipeline are wired.
-pub struct StubExtractionService;
-
-impl ExtractionService for StubExtractionService {
-    fn extract<'a>(
-        &'a self,
-        _request: ExtractionRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<ExtractionResponse, AppError>> + Send + 'a>> {
-        Box::pin(async {
-            Err(AppError::internal_error(
-                "extraction pipeline is not yet initialized",
-            ))
-        })
-    }
-}
-
 /// `POST /api/v1/extract` handler validating multipart upload, size limits, and XOR parameters.
 pub async fn extract_handler(
     State(state): State<AppState>,
