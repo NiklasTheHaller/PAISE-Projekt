@@ -56,14 +56,20 @@ pub fn target_json_schema(target: &ExtractionTarget) -> Value {
     }
 }
 
-/// Removes metadata keywords (`$schema`, `$id`) that are unnecessary for Gemini output constraints.
+/// Removes metadata keywords (`$schema`, `$id`) recursively before forwarding to Gemini.
 pub fn sanitize_schema_for_gemini(schema: &Value) -> Value {
-    let mut cloned = schema.clone();
-    if let Some(obj) = cloned.as_object_mut() {
-        obj.remove("$schema");
-        obj.remove("$id");
+    match schema {
+        Value::Object(map) => {
+            let cleaned = map
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "$schema" | "$id"))
+                .map(|(k, v)| (k.clone(), sanitize_schema_for_gemini(v)))
+                .collect();
+            Value::Object(cleaned)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_schema_for_gemini).collect()),
+        other => other.clone(),
     }
-    cloned
 }
 
 /// Builds `(system_instruction, user_input)` with prompt-injection delimiters around document text.

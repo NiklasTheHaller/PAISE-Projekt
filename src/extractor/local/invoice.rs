@@ -77,30 +77,16 @@ pub fn extract_invoice_draft(raw_text: &str) -> LocalExtractionDraft {
     let mut data = Map::new();
     let mut missing = Vec::new();
 
-    match &invoice_number {
-        Some(v) => {
-            data.insert("invoice_number".to_string(), json!(v));
-        }
-        None => missing.push("invoice_number".to_string()),
-    }
-    match &date {
-        Some(v) => {
-            data.insert("date".to_string(), json!(v));
-        }
-        None => missing.push("date".to_string()),
-    }
-    match &vendor {
-        Some(v) => {
-            data.insert("vendor".to_string(), json!(v));
-        }
-        None => missing.push("vendor".to_string()),
-    }
-    match &currency {
-        Some(v) => {
-            data.insert("currency".to_string(), json!(v));
-        }
-        None => missing.push("currency".to_string()),
-    }
+    insert_required_string(
+        &mut data,
+        &mut missing,
+        "invoice_number",
+        invoice_number.as_deref(),
+    );
+    insert_required_string(&mut data, &mut missing, "date", date.as_deref());
+    insert_required_string(&mut data, &mut missing, "vendor", vendor.as_deref());
+    insert_required_string(&mut data, &mut missing, "currency", currency.as_deref());
+
     match total_amount {
         Some(v) => {
             data.insert("total_amount".to_string(), json!(v));
@@ -127,6 +113,20 @@ pub fn extract_invoice_draft(raw_text: &str) -> LocalExtractionDraft {
         partial_data: Value::Object(data),
         missing_required_fields: missing,
         is_complete_and_plausible,
+    }
+}
+
+fn insert_required_string(
+    data: &mut Map<String, Value>,
+    missing: &mut Vec<String>,
+    key: &str,
+    value: Option<&str>,
+) {
+    match value {
+        Some(v) => {
+            data.insert(key.to_string(), json!(v));
+        }
+        None => missing.push(key.to_string()),
     }
 }
 
@@ -250,6 +250,13 @@ fn extract_vendor(text: &str) -> Option<String> {
             || lower == "invoice"
             || lower.starts_with("an:")
             || lower.starts_with("bill to")
+            || lower.starts_with("kunde:")
+            || lower.starts_with("customer:")
+            || lower.starts_with("client:")
+            || lower.starts_with("empfänger:")
+            || lower.starts_with("empfaenger:")
+            || lower.starts_with("rechnungsempfänger:")
+            || lower.starts_with("recipient:")
             || lower.contains("rechnungsnummer")
             || lower.contains("invoice number")
         {
@@ -580,5 +587,20 @@ Gesamtbetrag: 500,00 EUR
         let draft = extract_invoice_draft(text);
         assert!(!draft.is_complete_and_plausible);
         assert_eq!(draft.missing_required_fields, vec!["invoice_number"]);
+    }
+
+    #[test]
+    fn skips_recipient_company_line_and_picks_issuer_vendor() {
+        let text = "\
+Rechnung
+Kunde: Beta Client GmbH
+Acme Cloud Services GmbH
+Rechnungsnummer: RE-2026-42
+Rechnungsdatum: 14.10.2026
+Gesamtbetrag: 250,00 EUR
+";
+        let draft = extract_invoice_draft(text);
+        assert!(draft.is_complete_and_plausible);
+        assert_eq!(draft.partial_data["vendor"], "Acme Cloud Services GmbH");
     }
 }

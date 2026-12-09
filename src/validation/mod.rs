@@ -1,3 +1,4 @@
+use chrono::NaiveDate;
 use serde_json::Value;
 
 use crate::{
@@ -198,26 +199,20 @@ fn validate_line_item(index: usize, item: &LineItem) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Checks `YYYY-MM-DD` numeric date syntax (strict range checks are tightened further with `chrono`).
+/// Checks strict `YYYY-MM-DD` calendar date validity using `chrono::NaiveDate`.
 pub fn is_valid_iso_date_syntax(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return false;
     }
-    let digits_ok = bytes
+    if !bytes
         .iter()
         .enumerate()
-        .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
-    if !digits_ok {
+        .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
         return false;
     }
-    let Ok(month) = s[5..7].parse::<u32>() else {
-        return false;
-    };
-    let Ok(day) = s[8..10].parse::<u32>() else {
-        return false;
-    };
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
 /// Checks 3-letter uppercase ASCII ISO-4217 currency syntax.
@@ -309,5 +304,17 @@ mod tests {
         });
         let err = OutputValidator::validate_value(&target, bad_currency).unwrap_err();
         assert_eq!(err.code, ErrorCode::SchemaValidationFailed);
+
+        let bad_calendar_date = json!({
+            "invoice_number": "RE-1",
+            "date": "2026-02-31",
+            "vendor": "Acme GmbH",
+            "currency": "EUR",
+            "total_amount": 100.0,
+            "tax_amount": null,
+            "line_items": []
+        });
+        let date_err = OutputValidator::validate_value(&target, bad_calendar_date).unwrap_err();
+        assert_eq!(date_err.code, ErrorCode::SchemaValidationFailed);
     }
 }

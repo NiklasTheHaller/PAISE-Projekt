@@ -126,10 +126,10 @@ fn find_kv_value(text: &str, labels: &[String]) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        let lower_line = trimmed.to_lowercase();
-        for label in labels {
-            if let Some(rest) = match_labeled_prefix(&lower_line, trimmed, label) {
-                let value = rest.trim();
+        if let Some((key, val)) = split_kv_line(trimmed) {
+            let normalized_key = key.trim().to_lowercase();
+            if labels.contains(&normalized_key) {
+                let value = val.trim();
                 if !value.is_empty() {
                     return Some(value.to_string());
                 }
@@ -139,19 +139,8 @@ fn find_kv_value(text: &str, labels: &[String]) -> Option<String> {
     None
 }
 
-fn match_labeled_prefix<'a>(lower_line: &str, orig_line: &'a str, label: &str) -> Option<&'a str> {
-    if !lower_line.starts_with(label) {
-        return None;
-    }
-    let after = &orig_line[label.len()..];
-    let after_ws = after.trim_start();
-    if let Some(rest) = after_ws.strip_prefix(':') {
-        return Some(rest);
-    }
-    if let Some(rest) = after_ws.strip_prefix(" - ") {
-        return Some(rest);
-    }
-    None
+fn split_kv_line(line: &str) -> Option<(&str, &str)> {
+    line.split_once(':').or_else(|| line.split_once(" - "))
 }
 
 fn coerce_value(prop_name: &str, prop_type: &str, raw: &str) -> Option<Value> {
@@ -242,5 +231,21 @@ Grade: 1,3
         let text = "This document only contains unstructured prose without key value pairs.";
         let draft = extract_custom_schema_draft(text, &schema);
         assert!(!draft.is_complete_and_plausible);
+    }
+
+    #[test]
+    fn handles_multibyte_uppercase_unicode_without_panicking() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "recipient": { "type": "string" }
+            },
+            "required": ["recipient"]
+        });
+        // Leading 'ẞ' (3 bytes -> "ß" 2 bytes) and 'İ' (2 bytes -> "i\u{307}" 3 bytes)
+        let text = "ẞ: test\nİ: test\nEmpfänger: Max Mustermann\n";
+        let draft = extract_custom_schema_draft(text, &schema);
+        assert!(draft.is_complete_and_plausible);
+        assert_eq!(draft.partial_data["recipient"], "Max Mustermann");
     }
 }

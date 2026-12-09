@@ -119,8 +119,7 @@ async fn parse_multipart_request(mut multipart: Multipart) -> Result<ExtractionR
                 schema_raw = Some(read_text_field(field, "schema").await?);
             }
             _ => {
-                // Drain unknown fields safely up to a small cap or reject? Ignore gracefully while bounding memory.
-                let _ = read_text_field(field, "unknown").await?;
+                drain_bounded_field(field).await?;
             }
         }
     }
@@ -155,6 +154,23 @@ async fn read_text_field(
     }
     String::from_utf8(buf)
         .map_err(|_| AppError::invalid_parameters(format!("field '{name}' must be valid UTF-8")))
+}
+
+async fn drain_bounded_field(
+    mut field: axum::extract::multipart::Field<'_>,
+) -> Result<(), AppError> {
+    let mut total = 0usize;
+    while let Some(chunk) = field.chunk().await.map_err(|err| {
+        AppError::invalid_parameters(format!("failed reading multipart field: {err}"))
+    })? {
+        total = total.saturating_add(chunk.len());
+        if total > MAX_TEXT_FIELD_BYTES {
+            return Err(AppError::invalid_parameters(
+                "unexpected multipart field exceeds maximum allowed size",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn resolve_extraction_target(
