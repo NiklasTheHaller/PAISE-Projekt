@@ -86,11 +86,13 @@ Alle während der Implementierung notwendigen Anpassungen gegenüber [docs/archi
   - `POST /api/v1/extract` mit `examples/rechnung.pdf` + `profile=invoice` → `HTTP 200`, `"extraction_source": "local"`, `processing_time_ms: 18` (`NFA-01` ≤ 50 ms erfüllt).
   - `POST /api/v1/extract` mit `examples/zertifikat.pdf` + Custom-Schema → `HTTP 200`, `"extraction_source": "local"`, `processing_time_ms: 3`.
   - `POST /api/v1/extract` mit `examples/scan_leer.pdf` + `profile=invoice` → `HTTP 422`, `error_code: "EMPTY_TEXT_LAYER"`.
-- **Docker-Hinweis:** `Dockerfile` und `.dockerignore` wurden erstellt; ein lokaler `docker build` konnte nicht ausgeführt werden, da der Docker-Daemon auf dem Entwicklungsrechner zum Testzeitpunkt nicht gestartet war.
+- **Docker-Verifikation (`NFA-06`):**
+  - `docker build -t docupulse:local .` erfolgreich durchgeführt; resultierende Image-Größe: **62,8 MB** (unter dem Zielwert `< 80 MB` aus `NFA-06`).
+  - Container-Smoke-Test (`docker run -d --rm -p 18080:8080 docupulse:local`) verifiziert: `GET /health` → `HTTP 200`, `POST /api/v1/extract` mit `examples/rechnung.pdf` (`profile=invoice`) → `HTTP 200` (`"extraction_source": "local"`, `processing_time_ms: 7`), `examples/scan_leer.pdf` → `HTTP 422` (`EMPTY_TEXT_LAYER`).
 
 ---
 
 ## 6. Bekannte Grenzen & Ausblick auf Phase 4
 
 - **Live-Gemini-Test ohne API-Key:** Da aktuell kein `GEMINI_API_KEY` hinterlegt ist, wurde der Cloud-Fallback in Phase 3 gegen `wiremock` (HTTP-Protokoll-, Header-, `"store": false`-, `502`- und `504`-Tests) sowie `MockLlmClient` verifiziert; ein Live-Test mit echtem API-Key kann jederzeit per `.env` nachgeholt werden.
-- **Phase 4 (Qualitätssicherung & Tests):** Aufbauend auf der vorhandenen Offline-Testbasis werden in Phase 4 systematische Testmatrizen, Grenzwert-/Fuzz-Tests für komplexe PDF-Layouts, Lasttests (`ConcurrencyLimitLayer`), Speicher- und Latenzmessungen sowie ggf. der Docker-Build-Check ergänzt und ausgewertet.
+- **Phase 4 (Qualitätssicherung & Tests):** Aufbauend auf der vorhandenen Offline-Testbasis werden in Phase 4 systematische Testmatrizen, Grenzwert-/Fuzz-Tests für komplexe PDF-Layouts, Lasttests (`ConcurrencyLimitLayer`) sowie detaillierte Speicher- und Latenzmessungen ergänzt und ausgewertet.
