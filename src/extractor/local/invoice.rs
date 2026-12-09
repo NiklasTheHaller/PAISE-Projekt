@@ -36,7 +36,7 @@ static VENDOR_LABELED_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static TOTAL_PRIMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?im)^.*(?:gesamtbetrag|rechnungsbetrag|endbetrag|bruttobetrag|zahlbetrag|zu\s+zahlen|total\s+amount|grand\s+total|total\s+due|amount\s+due).*$",
+        r"(?im)^.*(?:gesamtbetrag|gesamtsumme|rechnungsbetrag|endbetrag|bruttobetrag|zahlbetrag|zu\s+zahlen|total\s+amount|grand\s+total|total\s+due|amount\s+due).*$",
     )
     .expect("valid regex")
 });
@@ -51,8 +51,10 @@ static TAX_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static TAX_EXCLUDED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:ust-?id|steuernummer|tax\s*id|vat\s*id|vat\s*no|kleinunternehmer)")
-        .expect("valid regex")
+    Regex::new(
+        r"(?i)(?:ust-?id|steuernummer|tax\s*id|vat\s*id|vat\s*no|kleinunternehmer|inkl\.?\s*(?:mwst|ust|vat|tax)|incl\.?\s*(?:vat|tax)|exkl\.?\s*(?:mwst|ust|vat|tax)|excl\.?\s*(?:vat|tax))",
+    )
+    .expect("valid regex")
 });
 
 static COMPANY_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -69,8 +71,20 @@ pub fn extract_invoice_draft(raw_text: &str) -> LocalExtractionDraft {
     let invoice_number = extract_invoice_number(&text);
     let date = extract_invoice_date(&text);
     let vendor = extract_vendor(&text);
-    let (total_amount, total_line_currency) = extract_total_and_currency(&text);
-    let tax_amount = extract_tax_amount(&text);
+    let (mut total_amount, mut total_line_currency) = extract_total_and_currency(&text);
+    let mut tax_amount = extract_tax_amount(&text);
+    if total_amount.is_none() || tax_amount.is_none() {
+        let stacked = extract_stacked_summary(&text);
+        if total_amount.is_none() {
+            total_amount = stacked.total_amount;
+        }
+        if total_line_currency.is_none() {
+            total_line_currency = stacked.currency;
+        }
+        if tax_amount.is_none() {
+            tax_amount = stacked.tax_amount;
+        }
+    }
     let currency = total_line_currency.or_else(|| normalize_currency(&text));
     let (line_items, table_detected) = extract_line_items(&text);
 
@@ -338,9 +352,134 @@ fn extract_trailing_amount(line: &str) -> Option<f64> {
     last_amount
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableColumnOrder {
+    QtyBeforePrice,
+    PriceBeforeQty,
+}
+
+#[derive(Debug, Default)]
+struct StackedSummary {
+    total_amount: Option<f64>,
+    tax_amount: Option<f64>,
+    currency: Option<String>,
+}
+
+fn extract_stacked_summary(text: &str) -> StackedSummary {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut summary = StackedSummary::default();
+
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        if parse_standalone_amount_line(lines[idx]).is_some() {
+            let start = idx;
+            while idx < lines.len() && parse_standalone_amount_line(lines[idx]).is_some() {
+                idx += 1;
+            }
+            let count = idx - start;
+            if count >= 2 && start >= count {
+                let labels = &lines[start - count..start];
+                let cue_matches = labels
+                    .iter()
+                    .filter(|l| is_summary_cue_line(&l.to_lowercase()))
+                    .count();
+                if cue_matches >= 2 {
+                    let mut candidate = StackedSummary::default();
+                    for i in 0..count {
+                        let label = labels[i];
+                        let lower = label.to_lowercase();
+                        let Some((amount, curr)) = parse_standalone_amount_line(lines[start + i])
+                        else {
+                            continue;
+                        };
+                        if is_stacked_total_label(label, &lower) {
+                            candidate.total_amount = Some(amount);
+                            if curr.is_some() {
+                                candidate.currency = curr;
+                            }
+                        } else if TAX_LINE_RE.is_match(label) && !TAX_EXCLUDED_RE.is_match(label) {
+                            candidate.tax_amount = Some(amount);
+                        }
+                    }
+                    if candidate.total_amount.is_some() || candidate.tax_amount.is_some() {
+                        summary = candidate;
+                    }
+                }
+            }
+        } else {
+            idx += 1;
+        }
+    }
+
+    summary
+}
+
+fn parse_standalone_amount_line(line: &str) -> Option<(f64, Option<String>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('%') {
+        return None;
+    }
+
+    let mut stripped = trimmed.to_lowercase();
+    for marker in [
+        "eur", "euro", "usd", "chf", "gbp", "sfr.", "fr.", "€", "$", "£",
+    ] {
+        stripped = stripped.replace(marker, "");
+    }
+
+    let residual: String = stripped
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '+' | '-' | '.' | ','))
+        .collect();
+    if residual.is_empty() || !residual.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    let amount = normalize_amount(trimmed)?;
+    Some((amount, normalize_currency(trimmed)))
+}
+
+fn is_summary_cue_line(lower: &str) -> bool {
+    lower.contains("gesamt")
+        || lower.contains("summe")
+        || lower.contains("total")
+        || lower.contains("mwst")
+        || lower.contains("ust")
+        || lower.contains("vat")
+        || lower.contains("tax")
+        || lower.contains("versand")
+        || lower.contains("shipping")
+        || lower.contains("netto")
+        || lower.contains("subtotal")
+        || lower.contains("sub total")
+        || lower.contains("zwischensumme")
+}
+
+fn is_stacked_total_label(label: &str, lower: &str) -> bool {
+    if lower.contains("zwischensumme")
+        || lower.contains("subtotal")
+        || lower.contains("sub total")
+        || lower.contains("netto")
+        || lower.contains("net amount")
+        || lower.contains("exkl")
+        || lower.contains("excl")
+        || lower.contains("gesamt der artikel")
+        || lower.contains("versand")
+        || lower.contains("service")
+    {
+        return false;
+    }
+    TOTAL_PRIMARY_RE.is_match(label) || TOTAL_FALLBACK_RE.is_match(label)
+}
+
 fn extract_line_items(text: &str) -> (Vec<LineItem>, bool) {
     let mut in_table = false;
     let mut table_detected = false;
+    let mut column_order = TableColumnOrder::QtyBeforePrice;
     let mut items = Vec::new();
     let mut pending_row: Option<(String, usize)> = None;
 
@@ -355,6 +494,7 @@ fn extract_line_items(text: &str) -> (Vec<LineItem>, bool) {
             if is_table_header_line(&lower) {
                 in_table = true;
                 table_detected = true;
+                column_order = detect_table_column_order(&lower);
             }
             continue;
         }
@@ -367,7 +507,7 @@ fn extract_line_items(text: &str) -> (Vec<LineItem>, bool) {
             continue;
         }
 
-        if let Some(item) = parse_line_item_row(line) {
+        if let Some(item) = parse_line_item_row(line, column_order) {
             items.push(item);
             pending_row = None;
             continue;
@@ -375,7 +515,7 @@ fn extract_line_items(text: &str) -> (Vec<LineItem>, bool) {
 
         if let Some((prev, count)) = pending_row.take() {
             let combined = format!("{prev} {line}");
-            if let Some(item) = parse_line_item_row(&combined) {
+            if let Some(item) = parse_line_item_row(&combined, column_order) {
                 items.push(item);
             } else if count < 3 {
                 pending_row = Some((combined, count + 1));
@@ -388,6 +528,30 @@ fn extract_line_items(text: &str) -> (Vec<LineItem>, bool) {
     }
 
     (items, table_detected)
+}
+
+fn detect_table_column_order(lower: &str) -> TableColumnOrder {
+    let price_pos = [
+        "stückpreis",
+        "stueckpreis",
+        "einzelpreis",
+        "unit price",
+        "rate/price",
+        "rate",
+    ]
+    .iter()
+    .filter_map(|kw| lower.find(kw))
+    .min();
+
+    let qty_pos = ["menge", "anzahl", "hrs/qty", "qty", "hrs"]
+        .iter()
+        .filter_map(|kw| lower.find(kw))
+        .min();
+
+    match (price_pos, qty_pos) {
+        (Some(p), Some(q)) if p < q => TableColumnOrder::PriceBeforeQty,
+        _ => TableColumnOrder::QtyBeforePrice,
+    }
 }
 
 fn has_subtotal_cue(text: &str) -> bool {
@@ -414,8 +578,11 @@ fn is_table_header_line(lower: &str) -> bool {
         || lower.contains("produkt")
         || lower.contains("item");
     let has_price_or_qty = lower.contains("menge")
+        || lower.contains("anzahl")
         || lower.contains("qty")
         || lower.contains("hrs")
+        || lower.contains("stückpreis")
+        || lower.contains("stueckpreis")
         || lower.contains("einzelpreis")
         || lower.contains("unit price")
         || lower.contains("rate")
@@ -437,6 +604,9 @@ fn is_table_end_line(lower: &str) -> bool {
         || lower.contains("mehrwertsteuer")
         || lower.contains("ust.")
         || lower.contains("umsatzsteuer")
+        || lower.contains("gesamt der artikel")
+        || lower.contains("gesamtsumme")
+        || lower.contains("gesamtpreis")
         || lower.contains("gesamtbetrag")
         || lower.contains("rechnungsbetrag")
         || lower.contains("endbetrag")
@@ -445,6 +615,8 @@ fn is_table_end_line(lower: &str) -> bool {
         || lower.contains("total amount")
         || lower.contains("grand total")
         || lower.contains("amount due")
+        || lower.contains("enthaltene mwst")
+        || lower.contains("zahlungsmethode")
         || lower.starts_with("total:")
         || lower.starts_with("total ")
         || lower.starts_with("vat ")
@@ -453,21 +625,21 @@ fn is_table_end_line(lower: &str) -> bool {
         || lower.contains("iban")
 }
 
-fn parse_line_item_row(line: &str) -> Option<LineItem> {
+fn parse_line_item_row(line: &str, column_order: TableColumnOrder) -> Option<LineItem> {
     let normalized = line.replace('|', " ");
     let raw_tokens: Vec<&str> = normalized.split_whitespace().collect();
     if raw_tokens.len() < 4 {
         return None;
     }
 
-    parse_trailing_qty_row(&raw_tokens).or_else(|| parse_leading_qty_row(&raw_tokens))
+    parse_trailing_qty_row(&raw_tokens, column_order).or_else(|| parse_leading_qty_row(&raw_tokens))
 }
 
-fn parse_trailing_qty_row(raw_tokens: &[&str]) -> Option<LineItem> {
-    // Walk from the right to collect the trailing 3 numeric fields: total, unit_price, quantity.
-    let mut total_idx = None;
-    let mut unit_idx = None;
-    let mut qty_idx = None;
+fn parse_trailing_qty_row(raw_tokens: &[&str], column_order: TableColumnOrder) -> Option<LineItem> {
+    // Walk from the right to collect the trailing 3 numeric fields.
+    let mut third_idx = None;
+    let mut second_idx = None;
+    let mut first_idx = None;
 
     for (idx, tok) in raw_tokens.iter().enumerate().rev() {
         if is_ignorable_table_token(tok) {
@@ -475,31 +647,39 @@ fn parse_trailing_qty_row(raw_tokens: &[&str]) -> Option<LineItem> {
         }
         let cleaned = tok.trim_end_matches(['x', 'X']);
         if parse_numeric_token(cleaned).is_some() {
-            if total_idx.is_none() {
-                total_idx = Some(idx);
-            } else if unit_idx.is_none() {
-                unit_idx = Some(idx);
+            if third_idx.is_none() {
+                third_idx = Some(idx);
+            } else if second_idx.is_none() {
+                second_idx = Some(idx);
             } else {
-                qty_idx = Some(idx);
+                first_idx = Some(idx);
                 break;
             }
-        } else if total_idx.is_some() {
+        } else if third_idx.is_some() {
             // Once we started hitting numbers on the right and encounter descriptive text, stop.
             break;
         }
     }
 
-    let (qty_i, unit_i, total_i) = (qty_idx?, unit_idx?, total_idx?);
-    let quantity = parse_numeric_token(raw_tokens[qty_i].trim_end_matches(['x', 'X']))?;
-    let unit_price = normalize_amount(raw_tokens[unit_i])?;
+    let (first_i, second_i, total_i) = (first_idx?, second_idx?, third_idx?);
+    let (quantity, unit_price) = match column_order {
+        TableColumnOrder::QtyBeforePrice => (
+            parse_numeric_token(raw_tokens[first_i].trim_end_matches(['x', 'X']))?,
+            normalize_amount(raw_tokens[second_i])?,
+        ),
+        TableColumnOrder::PriceBeforeQty => (
+            parse_numeric_token(raw_tokens[second_i].trim_end_matches(['x', 'X']))?,
+            normalize_amount(raw_tokens[first_i])?,
+        ),
+    };
     let total = normalize_amount(raw_tokens[total_i])?;
 
     if quantity <= 0.0 || (quantity * unit_price - total).abs() > 0.05 {
         return None;
     }
 
-    // Description sits before `qty_i` (skipping an optional leading position index like `1` or `1.`).
-    let mut desc_tokens = &raw_tokens[..qty_i];
+    // Description sits before `first_i` (skipping an optional leading position index like `1` or `1.`).
+    let mut desc_tokens = &raw_tokens[..first_i];
     if let Some(first) = desc_tokens.first()
         && is_leading_position_index(first)
         && desc_tokens.len() > 1
@@ -756,5 +936,65 @@ Total $93.50
                 .missing_required_fields
                 .contains(&"line_items".to_string())
         );
+    }
+
+    #[test]
+    fn extracts_lg_electronics_split_summary_and_price_before_qty() {
+        let text = "\
+LG Electronics Deutschland GmbH
+Alfred-Herrhausen-Allee 3-5
+65760 Eschborn
+Ust-IDNr. ATU61656158
+RECHNUNG RECHNUNGSNR. INV14197259
+RECHNUNGSDATUM 04/12/2026
+LIEFERDATUM 30/11/2026
+ARTIKEL ARTIKEL BEZEICHNUNG STÜCKPREIS € MENGE GESAMTBETRAG €
+OLED55C5ELB.AEU OLED TV 55 (UD) 854,10 1 854,10
+Zahlungsmethode : Kreditkarte Gesamt der Artikel inkl. MwSt.
+Versandkosten inkl. MwSt.
+Service/Installationskosten inkl. MWSt.
+Gesamtsumme inkl. MwSt.
+Gesamtpreis Netto (exkl. MWSt)
+Enthaltene MwSt. (20%)
+854,10
+0,00
+0,00
+854,10
+711,75
+142,35
+";
+        let draft = extract_invoice_draft(text);
+        assert!(draft.is_complete_and_plausible, "draft: {draft:?}");
+        assert_eq!(
+            draft.partial_data["vendor"],
+            "LG Electronics Deutschland GmbH"
+        );
+        assert_eq!(draft.partial_data["invoice_number"], "INV14197259");
+        assert_eq!(draft.partial_data["date"], "2026-12-04");
+        assert_eq!(draft.partial_data["currency"], "EUR");
+        assert_eq!(draft.partial_data["total_amount"], 854.1);
+        assert_eq!(draft.partial_data["tax_amount"], 142.35);
+
+        let items = draft.partial_data["line_items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["description"], "OLED55C5ELB.AEU OLED TV 55 (UD)");
+        assert_eq!(items[0]["quantity"], 1.0);
+        assert_eq!(items[0]["unit_price"], 854.1);
+        assert_eq!(items[0]["total"], 854.1);
+    }
+
+    #[test]
+    fn does_not_confuse_inkl_mwst_total_line_with_tax_amount() {
+        let text = "\
+Acme Cloud Services GmbH
+Rechnungsnummer: RE-2026-500
+Rechnungsdatum: 04.12.2026
+Gesamtsumme inkl. MwSt.: 854,10 EUR
+Enthaltene MwSt. (20%): 142,35 EUR
+";
+        let draft = extract_invoice_draft(text);
+        assert!(draft.is_complete_and_plausible, "draft: {draft:?}");
+        assert_eq!(draft.partial_data["total_amount"], 854.1);
+        assert_eq!(draft.partial_data["tax_amount"], 142.35);
     }
 }
