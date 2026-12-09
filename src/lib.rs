@@ -2,6 +2,7 @@ pub mod api;
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod extractor;
 pub mod pdf;
 pub mod validation;
 
