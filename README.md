@@ -1,8 +1,8 @@
 # 🦀 DocuPulse – Document Processing API
 > **Leichtgewichtige, typsichere REST-API für Software-Entwickler: PDF-Dokumente einlesen, semantisch analysieren und als strikt validiertes JSON ausgeben.**
 
-[![Rust](https://img.shields.io/badge/Rust-1.75+-DEA584.svg?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Axum](https://img.shields.io/badge/Axum-0.7+-black.svg)](https://github.com/tokio-rs/axum)
+[![Rust](https://img.shields.io/badge/Rust-1.85+-DEA584.svg?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Axum](https://img.shields.io/badge/Axum-0.8+-black.svg)](https://github.com/tokio-rs/axum)
 [![Serde](https://img.shields.io/badge/Serde-JSON-orange.svg)](https://serde.rs/)
 [![Gemini API](https://img.shields.io/badge/AI-Google_Gemini_Flash-4285F4.svg)](https://ai.google.dev/)
 
@@ -61,7 +61,7 @@ flowchart TD
     end
 
     subgraph ExternalAI["Stufe 2: KI-Fallback"]
-        Gemini["Google Gemini API<br>(Gemini Flash, JSON-Modus)"]
+        Gemini["Google Gemini API<br>(Interactions API / gemini-3.5-flash-lite)"]
     end
 
     Developer -->|"Multipart POST: PDF + profile/schema"| Router
@@ -81,16 +81,75 @@ flowchart TD
 
 ---
 
-## 5. Quickstart & Entwickler-Vorschau (Zielbild)
+## 5. Setup, Konfiguration & Quickstart (Phase 3 MVP)
 
-### 1. Synchroner PDF-Upload mit Standardprofil (`invoice`)
+### 5.1 Voraussetzungen
+- **Lokal (empfohlen für Entwicklung & Tests):** Rust-Toolchain (`rustc` / `cargo`, Rust Edition 2024 – getestet mit `1.99.1`).
+- **Optional (Container-Betrieb):** Docker.
+- **Optional (Cloud-AI-Fallback):** Ein kostenloser API-Key aus Google AI Studio (`GEMINI_API_KEY`). **Die lokale Extraktion (`extraction_source: "local"`) sowie alle automatisierten Offline-Tests funktionieren vollständig ohne API-Key.**
+
+### 5.2 Konfiguration (`.env`)
+Vorlage kopieren und bei Bedarf anpassen:
+
 ```bash
-curl -X POST "http://localhost:8000/api/v1/extract" \
-  -F "file=@rechnung.pdf" \
+cp .env.example .env
+```
+
+> Unter Windows PowerShell: `Copy-Item .env.example .env`
+
+| Variable | Standardwert | Beschreibung |
+| :--- | :--- | :--- |
+| `HOST` | `0.0.0.0` | Bind-Adresse des HTTP-Servers |
+| `PORT` | `8000` | HTTP-Port (`8080` im `Dockerfile`) |
+| `LOG_LEVEL` | `info` | Log-Level für strukturierte JSON-Logs (`RUST_LOG` überschreibt dies bei Bedarf) |
+| `MAX_CONCURRENT_REQUESTS` | `16` | Gleichzeitige `/api/v1/extract`-Requests (`ConcurrencyLimitLayer`, `>= 1`) |
+| `GEMINI_API_KEY` | *(leer)* | Optionaler Google Gemini API-Key für Stufe-2-Fallback (`503`, falls leer & Fallback nötig) |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Verwendetes Gemini-Modell für den Fallback über die Interactions API |
+| `GEMINI_API_BASE_URL` | `https://generativelanguage.googleapis.com` | Basis-URL der Gemini API |
+| `GEMINI_TIMEOUT_SECS` | `15` | Timeout für Stufe-2-Fallback-Aufrufe in Sekunden (`>= 1`) |
+
+### 5.3 Lokal starten & testen
+
+```bash
+# 1. Server lokal im Release-Modus starten (empfohlen für < 50 ms Latenz)
+cargo run --release --bin docupulse
+
+# Alternativ im Debug-Modus:
+cargo run --bin docupulse
+
+# 2. Alle Offline-Unit- und Integrationstests ausführen
+cargo test
+
+# 3. Beispiel-PDFs bei Bedarf neu generieren (liegen bereits unter examples/ vor)
+cargo run --example generate_samples
+```
+
+### 5.4 Mit Docker starten (Multi-Stage-Container)
+
+```bash
+docker build -t docupulse:local .
+docker run --rm -p 8080:8080 -e GEMINI_API_KEY="" docupulse:local
+```
+
+Im Container lauscht DocuPulse standardmäßig auf Port `8080`.
+
+### 5.5 API-Demo mit den mitgelieferten Beispiel-PDFs
+
+> **Hinweis für Windows PowerShell:** `curl` ist in PowerShell ein Alias für `Invoke-WebRequest`. Verwende unter PowerShell explizit `curl.exe` und beachte, dass PowerShell verschachtelte JSON-Anführungszeichen beim Weiterreichen an native Programme entfernen kann (für JSON-Schemas empfiehlt sich unter PowerShell `schema=<schema.json` ohne UTF-8-BOM oder die Übergabe via WSL/Git Bash).
+
+#### 1. Health-Check (`GET /health`)
+```bash
+curl.exe -s http://localhost:8000/health
+```
+
+#### 2. Synchroner PDF-Upload mit Standardprofil (`profile=invoice`, lokal gelöst)
+```bash
+curl.exe -X POST "http://localhost:8000/api/v1/extract" \
+  -F "file=@examples/rechnung.pdf" \
   -F "profile=invoice"
 ```
 
-**Erwartete JSON-Antwort (`HTTP 200 OK`):**
+**Reproduzierte JSON-Antwort (`HTTP 200 OK`):**
 ```json
 {
   "status": "success",
@@ -100,64 +159,87 @@ curl -X POST "http://localhost:8000/api/v1/extract" \
     "pages": 1
   },
   "data": {
-    "invoice_number": "RE-2026-9812",
-    "date": "2026-10-14",
-    "vendor": "Acme Cloud Services GmbH",
     "currency": "EUR",
-    "total_amount": 1190.00,
-    "tax_amount": 190.00,
+    "date": "2026-10-14",
+    "invoice_number": "RE-2026-9812",
     "line_items": [
       {
         "description": "Server Hosting Q4",
-        "quantity": 1,
-        "unit_price": 1000.00,
-        "total": 1000.00
+        "quantity": 1.0,
+        "total": 1000.0,
+        "unit_price": 1000.0
       }
-    ]
+    ],
+    "tax_amount": 190.0,
+    "total_amount": 1190.0,
+    "vendor": "Acme Cloud Services GmbH"
   },
   "processing_time_ms": 18
 }
 ```
 
-### 2. Generische Extraktion mit benutzerdefiniertem JSON-Schema (`schema`)
+#### 3. Generische Extraktion mit benutzerdefiniertem JSON-Schema (`schema`)
 ```bash
 curl -X POST "http://localhost:8000/api/v1/extract" \
-  -F "file=@zertifikat.pdf" \
-  -F 'schema={
-        "type": "object",
-        "properties": {
-          "recipient": {"type": "string"},
-          "course_name": {"type": "string"},
-          "grade": {"type": "number"}
-        },
-        "required": ["recipient", "course_name"]
-      }'
+  -F "file=@examples/zertifikat.pdf" \
+  -F 'schema={"type":"object","properties":{"recipient":{"type":"string"},"course_name":{"type":"string"},"grade":{"type":"number"}},"required":["recipient","course_name"]}'
 ```
+
+#### 4. Fehlerdiagnose bei Scan-PDF ohne Textlayer (`HTTP 422`)
+```bash
+curl.exe -X POST "http://localhost:8000/api/v1/extract" \
+  -F "file=@examples/scan_leer.pdf" \
+  -F "profile=invoice"
+```
+
+### 5.6 Fehlercodes im Überblick
+
+| HTTP | `error_code` | Bedeutung |
+| :--- | :--- | :--- |
+| `400` | `INVALID_PARAMETERS` / `UNSUPPORTED_PROFILE` / `INVALID_SCHEMA` / `INVALID_PDF` / `ENCRYPTED_PDF` | Fehlerhafte Request-Parameter, ungültiges Schema oder defektes/verschlüsseltes PDF |
+| `413` | `FILE_TOO_LARGE` | PDF-Upload überschreitet das 10-MB-Limit |
+| `422` | `PAGE_LIMIT_EXCEEDED` / `EMPTY_TEXT_LAYER` / `SCHEMA_VALIDATION_FAILED` | > 5 Seiten, Scan ohne Textlayer (< 20 druckbare Zeichen) oder Schema-Verletzung |
+| `502` | `UPSTREAM_AI_ERROR` | Fehlerhafte Antwort oder HTTP-Fehler von der Gemini API |
+| `503` | `LLM_FALLBACK_UNAVAILABLE` | Lokale Extraktion unvollständig und `GEMINI_API_KEY` nicht gesetzt |
+| `504` | `UPSTREAM_AI_TIMEOUT` | Gemini-Fallback überschreitet `GEMINI_TIMEOUT_SECS` (Standard: 15 s) |
 
 ---
 
-## 6. Projektstruktur & Deliverables (Phase 1 & Phase 2)
-
-Alle Dokumente aus **Phase 1 (Produktspezifikation)** und **Phase 2 (Softwarearchitektur)** sind im Repository verlinkt:
+## 6. Projektstruktur & Deliverables (Phase 1 bis Phase 3)
 
 ```text
 PAISE-Projekt/
 │
-├── README.md               # Projektüberblick: Idee, Problem, Zielgruppe & Projektziel
+├── Cargo.toml / Cargo.lock        # Rust-Projektdefinition & gepinnte Abhängigkeiten
+├── Dockerfile / .dockerignore     # Multi-Stage-Build (rust:1-slim-bookworm -> distroless)
+├── .env.example                   # Dokumentierte Umgebungsvariablen (ohne Secrets)
+├── README.md                      # Projektüberblick, Setup-, Konfigurations- & Startanleitung
 │
-├── docs/
-│   ├── requirements.md     # Phase 1: Detaillierte Anforderungen (11 User Stories, FA, NFA, MoSCoW)
-│   ├── mvp.md              # Phase 1: MVP-Scope, Hybrid-Flow, API-Kosten & Abhängigkeiten
-│   ├── architecture.md     # Phase 2: C4-Diagramme, Variantenvergleich, Tech-Stack, Datenmodell & API-Design
-│   ├── hosting.md          # Phase 2: Hosting-Vergleich (Cloud Run, Render, Railway, Fly.io, Hetzner) & Kosten
-│   ├── adr/                # Phase 2: Architecture Decision Records (ADR-001 bis ADR-003)
-│   │   ├── README.md
-│   │   ├── ADR-001-modular-monolith-rust-axum.md
-│   │   ├── ADR-002-local-first-hybrid-extraction-and-gemini-fallback.md
-│   │   └── ADR-003-stateless-in-memory-zero-retention-and-dual-validation.md
-│   └── ai-usage.md         # Phase 1 & 2: Dokumentation des KI-Einsatzes, Korrekturen & kritische Reflexion
+├── src/
+│   ├── main.rs                    # Bootstrap, .env, JSON-Tracing & Graceful Shutdown
+│   ├── lib.rs                     # App-Wiring (Production- & Test-Builder)
+│   ├── config.rs                  # Env-Konfiguration mit Secret-Redaction
+│   ├── error.rs                   # Zentraler AppError & 12 ErrorCodes
+│   ├── api/                       # HTTP-Adapter (GET /health, POST /api/v1/extract)
+│   ├── domain/                    # Invoice, LineItem, Request/Response-DTOs
+│   ├── pdf/                       # PdfParser-Trait & PureRustPdfParser (lopdf + pdf-extract)
+│   ├── extractor/
+│   │   ├── local/                 # Stufe 1: Normalizer, Invoice-Heuristik, Custom-Schema-KV
+│   │   └── llm/                   # Stufe 2: LlmClient-Trait & GeminiClient (Interactions API)
+│   ├── pipeline/                  # Hybrid-Orchestrator (spawn_blocking & Short-Circuit)
+│   └── validation/                # Duale Validierung (Serde + Offline-JSON-Schema)
 │
-└── [Ab Phase 3: Cargo.toml, src/, tests/]
+├── examples/                      # Generator + Demo-PDFs (rechnung.pdf, zertifikat.pdf, scan_leer.pdf)
+├── tests/                         # Offline-Unit-, Parser-, API- und Hybrid-Integrationstests
+│
+└── docs/
+    ├── requirements.md            # Phase 1: Anforderungen, 11 User Stories, MoSCoW
+    ├── mvp.md                     # Phase 1: MVP-Scope, Hybrid-Flow & Kostenbetrachtung
+    ├── architecture.md            # Phase 2: C4-Diagramme, Variantenvergleich, Datenmodell & API
+    ├── hosting.md                 # Phase 2: Hosting-Vergleich & Container-Konzept
+    ├── implementation.md          # Phase 3: Implementierungsüberblick, Entscheidungen & Abweichungen
+    ├── adr/                       # Phase 2: ADR-001 bis ADR-003
+    └── ai-usage.md                # Phase 1–3: Dokumentation des KI-Einsatzes & Reflexion
 ```
 
 ### Phase 1: Produktspezifikation & Anforderungsanalyse
@@ -169,5 +251,8 @@ PAISE-Projekt/
 - ☁️ **[docs/hosting.md](docs/hosting.md):** Hosting-Vergleich (Google Cloud Run, Render, Railway, Fly.io, Hetzner), Gesamtkostenrechnung und Multi-Stage-Docker-Deployment-Konzept.
 - 📑 **[docs/adr/](docs/adr/README.md):** Architecture Decision Records zu Architekturstil (`ADR-001`), Local-First Hybrid-Extraktion (`ADR-002`) und In-Memory-Verarbeitung / Pure-Rust PDF-Parsing / Dualer Validierung (`ADR-003`).
 
+### Phase 3: Implementierung (MVP)
+- ⚙️ **[docs/implementation.md](docs/implementation.md):** Überblick über die umgesetzten Module, technischen Entscheidungen, Sicherheitsmaßnahmen sowie dokumentierte Abweichungen gegenüber Phase 2.
+
 ### Phasenübergreifende KI-Dokumentation
-- 🤖 **[docs/ai-usage.md](docs/ai-usage.md):** Nachvollziehbare Dokumentation des KI-Einsatzes (inkl. Gemini 4 Neon und kritischer Überprüfung von KI-Vorschlägen) über Phase 1 und Phase 2 hinweg.
+- 🤖 **[docs/ai-usage.md](docs/ai-usage.md):** Nachvollziehbare Dokumentation des KI-Einsatzes (inkl. Prompts, Korrekturen, Bugfixing und Refactoring) über Phase 1, Phase 2 und Phase 3 hinweg.

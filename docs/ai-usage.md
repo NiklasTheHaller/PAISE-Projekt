@@ -167,3 +167,98 @@ Nicht jede naheliegende oder in Phase 1 vorweggenommene KI-Annahme hielt einer g
 ### 7.3 Fazit & Übergang in Phase 3 (Implementierung)
 Mit Abschluss von Phase 2 liegen eine umsetzungsreife modulare Struktur (`src/`-Layout), ein typsicheres In-Memory-Datenmodell, vollständige HTTP- und Fehlerverträge, drei begründete ADRs sowie ein konkreter Deployment-Plan vor. In **Phase 3 (Implementierung)** kann auf Basis dieser Spezifikation unmittelbar mit `Cargo.toml`, dem `PdfParser`- und `LlmClient`-Trait, der lokalen semantischen Engine und offline ausführbaren `cargo test`-Integrationstests begonnen werden.
 
+
+---
+
+# Phase 3: Implementierung (MVP)
+
+**Eingesetzte KI-Anwendungsfälle (Phase 3):**
+1. **Modulare Code- & API-Generierung:** Schrittweiser Aufbau von Konfiguration, Domänenmodellen, HTTP-Adapter (`axum`), `PureRustPdfParser`, `GeminiClient` und Hybrid-`Orchestrator` entlang der Phase-2-ADRs.
+2. **Iterative Entwicklung einer komplexeren Funktion (`SemanticEngine`):** Zweistufige Ausarbeitung der lokalen semantischen Extraktion in separaten, testgetriebenen Commits (`4bf0778` für Normalizer & Rechnungs-Header, `1e85b14` für Positionstabelle, Netto/Brutto-Plausibilität und Custom-Schema-KV-Matching).
+3. **Fehleranalyse & Bugfixing:** Diagnose und Behebung von Compiler-Lifetime-Fehlern (`E0106`), UTF-8-Slicing-Panic-Risiken (`schema_kv.rs`), schwacher Kalenderdatum-Validierung (`validation/mod.rs`) und PowerShell-Quoting-/BOM-Effekten beim `curl.exe`-Test.
+4. **Code Review & Refactoring:** Gezieltes Sicherheits- und Qualitäts-Review nach Fertigstellung des Durchstichs (Commit `f242112`).
+
+---
+
+## 8. Methodik & Nachvollziehbarer Git-Prozess
+
+Die Implementierung erfolgte bewusst **nicht** über einen einzigen großen Prompt („All-in-One-Generierung“), sondern in **kleinen, lokal getesteten und jeweils separat versionierten Meilensteinen**:
+
+1. `924835f` – Projektsetup, `.gitignore`, `.env.example`, `AppConfig`, `GET /health` + Smoke-Tests
+2. `6a8e92b` – Domänenmodelle, 12 `ErrorCode`s, duale Validierung & `POST /api/v1/extract` (Streaming-10-MB-Limit + XOR)
+3. `3019e2b` – `PureRustPdfParser` (`lopdf` + `pdf-extract`) + synthetische PDF-Fixtures
+4. `4bf0778` – Iteration 1 der `SemanticEngine`: DE/EN-Normalizer & Rechnungs-Header
+5. `1e85b14` – Iteration 2 der `SemanticEngine`: Positionstabelle, Summen-Plausibilität & Custom-Schema-KV
+6. `c9445bf` – `GeminiClient` (Interactions API mit `"store": false`) & Hybrid-`Orchestrator` + `wiremock`-Tests
+7. `f242112` – Code-Review-, Bugfix- & Refactoring-Pass
+8. `4115b6f` – Beispiel-PDFs (`examples/`) & Multi-Stage-`Dockerfile`
+
+Vor jedem Commit wurden `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test` ausgeführt.
+
+---
+
+## 9. Ausgewählte Prompts, Ergebnisse & Korrekturen von AI-Code
+
+### Beispiel 1: Veraltetes KI-Modell & Schutz vor Server-Retention bei Gemini (Architektur-Review vor Milestone 5)
+
+- **Kontext / Prompt-Ziel:** Implementierung des `GeminiClient` gemäß [docs/architecture.md](architecture.md) (dort ursprünglich mit `gemini-2.5-flash` und `generateContent`).
+- **KI-Prüfung & Befund:** Bei der Abfrage der aktuellen Gemini-API-Dokumentation zeigte sich, dass `gemini-2.5-flash` ab 01.12.2026 als *deprecated* markiert ist und Anfragen auf `gemini-3.5-flash-lite` umgeleitet werden. Zudem speichert die moderne Interactions API (`/v1beta/interactions`) Anfragen standardmäßig kurzzeitig (1 Tag im Free-Tier), sofern nicht explizit `"store": false` gesetzt wird — was `NFA-04` (Zero Data Retention) berührt.
+- **Finale Implementierung ([src/extractor/llm/gemini.rs](../src/extractor/llm/gemini.rs), `c9445bf`):**
+  - Default-Modell auf `gemini-3.5-flash-lite` aktualisiert und über `GEMINI_MODEL` konfigurierbar gemacht.
+  - Moderne Interactions API mit `response_format` (`mime_type: "application/json"`, `schema`) und explizitem **`"store": false`** eingesetzt.
+
+---
+
+### Beispiel 2: Iterative Entwicklung der `SemanticEngine` & Korrektur der Plausibilitätslogik
+
+- **Prompt (Iteration 1 → Iteration 2):**
+  ```text
+  Implementiere Stufe 1 (SemanticEngine) in zwei Schritten:
+  1) Normalizer (DE/EN Datum, Beträge, Währungen) und Rechnungs-Header ohne False Positives bei Kundennummern.
+  2) Positionstabellen-Parser, CompletenessCheck mit Plausibilitätsprüfung und generisches Key-Value-Matching für Custom-Schemas.
+  ```
+- **Problem im ersten Entwurf / Korrektur:**
+  1. **Netto- vs. Brutto-Positionen:** Eine naive Summenprüfung `sum(line_items) == total_amount` hätte Standardrechnungen im Format des `README.md`-Beispiels (`line_items` = 1.000,00 EUR netto, `tax_amount` = 190,00 EUR, `total_amount` = 1.190,00 EUR brutto) fälschlich als unplausibel eingestuft und unnötig an Gemini eskaliert.
+  2. **Leeres `required` im Custom-Schema:** Bei einem benutzerdefinierten JSON-Schema ohne `required`-Array hätte die bloße Prüfung „alle `required`-Felder vorhanden“ sofort `true` ergeben und `{}` lokal zurückgegeben.
+- **Unterschied in der finalen Umsetzung (`1e85b14`):**
+  - `check_invoice_completeness_and_plausibility` prüft explizit `(items_sum - total).abs() <= 0.02` **oder** `tax_amount.is_some_and(|tax| (items_sum + tax - total).abs() <= 0.02)`.
+  - `extract_custom_schema_draft` verlangt bei leerem `required`-Array mindestens einen lokal gematchten Property-Treffer (`matched_count > 0`) und anschließende Validierung durch `OutputValidator`.
+
+---
+
+### Beispiel 3: Fehleranalyse & Behebung eines Compiler-Fehlers und zweier Laufzeit-/Validierungsbugs
+
+1. **Compiler-Fehler `E0106` in Milestone 1 (`src/config.rs`):**
+   - **Ursache:** Die generierte Test-Hilfsfunktion `lookup_from(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> + '_` versuchte, eine anonyme Lifetime `'_` an die zwei Input-Lifetimes des Slice/Element-Typs zu binden, obwohl die HashMap bereits in die Closure gemoved wurde (`'static`).
+   - **Fix (`924835f`):** Lifetime-Parameter `+ '_` entfernt und `HashMap<&'static str, &'static str>` verwendet.
+2. **UTF-8-Slicing-Panic-Risiko in AI-generiertem Parser-Code (Milestone 6 Review, `f242112`):**
+   - **Ursache:** Die erste Version von `match_labeled_prefix` in [src/extractor/local/schema_kv.rs](../src/extractor/local/schema_kv.rs) prüfte `lower_line.starts_with(label)` auf dem kleingeschriebenen String und slicte anschließend die Originalzeile mit `&orig_line[label.len()..]`. Bei Unicode-Zeichen, deren UTF-8-Bytelänge sich beim Lowercasing ändert (z. B. `'ẞ'` 3 Bytes → `'ß'` 2 Bytes oder `'İ'` 2 Bytes → `'i\u{307}'` 3 Bytes), führt das Slicen mitten in einem Mehrbyte-Zeichen zu einem Laufzeit-Panic.
+   - **Fix:** Umstellung von Byte-Offset-Slicing auf `split_kv_line` (`split_once(':')` / `split_once(" - ")`) mit anschließendem Vergleich auf dem getrennten Schlüssel-Substring + Regressionstest `handles_multibyte_uppercase_unicode_without_panicking`.
+3. **Unvollständige Kalenderdatum-Prüfung (`2026-02-31`) & Empfänger-Verwechslung (`f242112`):**
+   - **Ursache:** `is_valid_iso_date_syntax` in [src/validation/mod.rs](../src/validation/mod.rs) prüfte nur `1..=12` und `1..=31`, sodass ein LLM-Halluzinationsdatum wie `2026-02-31` durchgerutscht wäre. Außerdem hätte `extract_vendor` in [src/extractor/local/invoice.rs](../src/extractor/local/invoice.rs) eine Zeile `Kunde: Beta Client GmbH` vor dem eigentlichen Aussteller als `vendor` wählen können.
+   - **Fix:** Strikte Kalenderprüfung via `chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")`, Ergänzung von Empfänger-Präfixen (`kunde:`, `customer:`, `empfänger:`, `recipient:`) sowie Regressionstests für beide Fälle.
+
+---
+
+### Beispiel 4: Security-Härtung & Code-Refactoring (`6a8e92b`, `f242112`)
+
+| Bereich | AI-Standardvorschlag | Gezielte menschliche Prüfung & Verbesserung |
+| :--- | :--- | :--- |
+| **JSON-Schema `$ref`-Sicherheit** | Standard-Dependency `jsonschema = "0.65"` | `default-features = false` in [Cargo.toml](../Cargo.toml) deaktiviert `resolve-http` und `resolve-file` und verhindert SSRF/Dateizugriffe durch untrusted Client-Schemas. |
+| **HTTP `413` im JSON-Format** | Axum `DefaultBodyLimit::max(10 MB)` | `DefaultBodyLimit` liefert Plain-Text statt JSON; durch `DefaultBodyLimit::disable()` + manuelles `Content-Length`- und Chunk-Limit bleibt `NFA-03` (100 % JSON) gewahrt. |
+| **Code-Duplikation & Robustheit** | 4 identische `match`-Blöcke in `extract_invoice_draft`; `read_text_field` für unbekannte Multipart-Felder | Refactored zu `insert_required_string`-Helper (`invoice.rs`) und `drain_bounded_field` ohne UTF-8-Zwang (`extract.rs`); rekursive Bereinigung von `$schema`/`$id` in `sanitize_schema_for_gemini` (`llm/mod.rs`). |
+
+---
+
+## 10. Kritische Reflexion (Phase 3)
+
+### Was gut funktioniert hat
+- **Kleine Meilensteine + Offline-TDD:** Das Aufteilen in kleine, fokussierte Commits verhinderte unüberschaubare Diffs. Jeder Baustein (`config`, `validation`, `pdf`, `local`, `llm`, `orchestrator`) war innerhalb von Sekunden über `cargo test` und `wiremock` überprüfbar.
+- **Gezieltes Review gegen Security- & Spec-Kriterien:** Standard-KI-Vorschläge (wie `DefaultBodyLimit`, Standard-Features bei `jsonschema` oder Byte-Slicing nach `to_lowercase()`) hätten ohne gezieltes Review subtile Fehler oder Spec-Verletzungen verursacht.
+
+### Grenzen & Herausforderungen
+- **Heuristische Textextraktion bei PDFs:** Deterministische Heuristiken decken typische DE/EN-Rechnungen und KV-Dokumente sehr schnell (3–18 ms) ab, stoßen aber bei stark verschachtelten Mehrspalten-Layouts an Grenzen — hier greift das Architekturkonzept gezielt über Stufe 2 (`GeminiClient`).
+- **Windows/PowerShell-Besonderheiten:** Beim Live-Test mit `curl.exe` zeigte sich, dass PowerShell verschachtelte JSON-Quotes bzw. `Set-Content -Encoding UTF8` (UTF-8-BOM) unterschiedlich behandelt. Entsprechende Hinweise wurden direkt in die Setup-Anleitung in [README.md](../README.md) aufgenommen.
+
+### Ausblick auf Phase 4
+Die funktionale MVP-Basis steht stabil, ist vollständig im Git-Repository versioniert und durch 44 automatisierte Offline-Tests sowie Live-Smoke-Tests verifiziert. In Phase 4 folgen systematische Testabdeckungs-Analysen, erweiterte Randfall-/Lasttests und eine abschließende Bewertung der Qualitätsziele.
